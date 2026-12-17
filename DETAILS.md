@@ -12,6 +12,24 @@ The API provides `GET /api/meta`, `POST /api/predict`, and `POST /api/fem`. Calc
 
 `python examples/forward_tm.py --fem --device cpu` writes `outputs/forward/bands.png` and `metrics.json`. Omit `--fem` for prediction only; use `--vector-file design.json` for your own vector. The plot marks the widest positive adjacent-band gap, if one exists. FEM comparison reports band-frequency MAE, RMSE, per-band MAE, per-gap IoU, and the mean IoU of gap pairs open in either result. Pairs closed in both results have no interval to compare and are omitted from that mean (`null` if all are closed). Metrics depend on the sampled k-path.
 
+### Cached inference
+
+The bundled checkpoint and training script encode each wave vector as
+`(kx, ky, 1, kx² + ky²)`. The last spectral block uses these
+features to mix the learned cross-mode matrices.
+
+For a multi-point sweep on one material, the CLI and browser demo evaluate the
+first three spectral blocks once. They share the final block's channel-mixed
+POD coefficients and local branch across the requested wave vectors. Adaptive
+mixing, reconstruction and output projection still run for each wave vector.
+Each prediction builds its own cache for the current material and weights.
+Single-point queries and training use the ordinary forward pass.
+
+Rayleigh–Ritz recovery still runs for each wave vector. The prediction time
+shown by the demo includes material-cache construction, mass assembly and
+Rayleigh–Ritz recovery. The supplementary paper benchmark measures network
+forward time.
+
 ## Training and evaluation
 
 `train_tm.py` defaults to `../data/ev10-rand_uniform.mat`. The original file has 1,000 material designs with 10 k-points each, but the loader prints material count, k-points per material, mesh nodes, modes, and total material-k samples rather than enforcing that exact dataset shape. Other data still must be compatible with the configured 1,089-node POD basis and 10-mode network. The raw dataset is deliberately not distributed. By default, the first 20% of material designs (up to 200) are the test set; remaining designs train the model. `--test-designs N` overrides that count.

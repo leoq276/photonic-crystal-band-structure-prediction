@@ -80,26 +80,16 @@ class EigenConv(nn.Module):
             self.k_net_fun = lambda x: None
         self.weight = nn.Parameter(w)  # complex64 parameter
 
-    def forward(
-        self,
-        x_real: torch.Tensor,
-        k: torch.Tensor,
-        basis: torch.Tensor,
-        basis_conj_T: torch.Tensor,
-    ):
-        """
-        x_real: float32 tensor shape (bs, 2*in_ch, M)
-        basis: complex64 tensor shape (M, modes)
-        returns: float32 tensor shape (bs, 2*out_ch, M)
-        """
-        real = x_real[:, : self.in_ch, :]  # (bs, in_ch, M)
-        imag = x_real[:, self.in_ch :, :]  # (bs, in_ch, M)
+    def project(self, x_real: torch.Tensor, basis_conj_T: torch.Tensor):
+        """Project nodal features onto the POD basis and mix channels."""
+        real = x_real[:, : self.in_ch, :]
+        imag = x_real[:, self.in_ch :, :]
         xc = torch.complex(real, imag)
-        coeff = torch.einsum("pm,bcm->bcp", basis_conj_T, xc)  # (bs, in_ch, modes)
-        h = torch.einsum("bcm,cdm->bdm", coeff, self.weight)  # (bs, out_ch, modes)
-        alpha_k = self.k_net_fun(k)
-        h = self.M(h, alpha_k)
+        coeff = torch.einsum("pm,bcm->bcp", basis_conj_T, xc)
+        return torch.einsum("bcm,cdm->bdm", coeff, self.weight)
 
+    def reconstruct(self, h: torch.Tensor, basis: torch.Tensor):
+        """Map spectral features back to mesh nodes."""
         basis_T = basis.transpose(0, 1)  # (modes, M)
         yc = torch.einsum("bdm,mp->bdp", h, basis_T)  # (bs, out_ch, M), complex64
 
@@ -110,6 +100,17 @@ class EigenConv(nn.Module):
         else:
             out = yc
         return out
+
+    def forward(
+        self,
+        x_real: torch.Tensor,
+        k: torch.Tensor,
+        basis: torch.Tensor,
+        basis_conj_T: torch.Tensor,
+    ):
+        h = self.project(x_real, basis_conj_T)
+        h = self.M(h, self.k_net_fun(k))
+        return self.reconstruct(h, basis)
 
 
 class BandedLinear(nn.Module):
@@ -263,3 +264,37 @@ class DEN(nn.Module):
         out = self.q(x)  # (bs, d_out, M)
         out = out.permute(0, 2, 1).contiguous()  # (bs, M, d_out)
         return out
+
+    @property
+    def supports_material_cache(self) -> bool:
+        """Only late fusion has a wave-vector-independent material trunk."""
+        return (
+            self.cplx
+            and bool(self.spec_convs)
+            and self.spec_convs[-1].k_net
+            and not any(conv.k_net for conv in self.spec_convs[:-1])
+        )
+
+    def forward_material_sweep(self, material_input: torch.Tensor, k: torch.Tensor):
+        """Predict one material at several k points with shared material features.
+
+        The input has shape [1, nodes, d_in], and the output order follows k.
+        The cache lives only for this sweep, so it cannot outlive the material
+        or parameter values used to build it.
+        """
+        if not self.supports_material_cache:
+            raise ValueError("Material caching requires wave-vector conditioning only in the final block.")
+        if material_input.ndim != 3 or material_input.shape[0] != 1:
+            raise ValueError("A material sweep requires one nodal input.")
+
+        x = self.p(material_input).permute(0, 2, 1).contiguous()
+        for i in range(self.n_layers - 1):
+            spectral = self.spec_convs[i](x, k[:1], self.basis[i], self.basis_T[i])
+            x = F.gelu(spectral + self.ws[i](x))
+
+        final = self.spec_convs[-1]
+        spectral_features = final.project(x, self.basis_T[-1])
+        local_features = self.ws[-1](x)
+        mixed = final.M(spectral_features, final.k_net_fun(k))
+        reconstructed = final.reconstruct(mixed, self.basis[-1])
+        return self.q(F.gelu(reconstructed + local_features)).permute(0, 2, 1).contiguous()

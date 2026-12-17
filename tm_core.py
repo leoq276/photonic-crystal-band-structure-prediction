@@ -1048,13 +1048,23 @@ class FastBandSolver:
             if k_indices is None
             else torch.as_tensor(k_indices, dtype=torch.long, device=self.device)
         )
-        x = self.model_input_from_unit_cell(uc_flat, selected)
         k_features = (
             self.K_batch[: self.Nk]
             if selected is None
             else self.K_batch.index_select(0, selected)
         )
-        f_ls = self.model(x, k_features)
+        if (
+            len(k_features) > 1
+            and self.model.supports_material_cache
+            and not self.model.training
+            and not torch.is_grad_enabled()
+        ):
+            eps_x = uc_flat.reshape(-1)[self.interp.eps_p_idx].unsqueeze(1)
+            material_input = torch.cat([eps_x, self.p_batch[0]], dim=1).unsqueeze(0)
+            f_ls = self.model.forward_material_sweep(material_input, k_features)
+        else:
+            x = self.model_input_from_unit_cell(uc_flat, selected)
+            f_ls = self.model(x, k_features)
         values, vecs = self.solve_from_subspace(
             f_ls,
             mass,
