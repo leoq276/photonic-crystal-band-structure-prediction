@@ -10,4 +10,4 @@ from examples.forward_tm import main
 
 
 if __name__ == "__main__":
-    main()
+    main(show_default=True)

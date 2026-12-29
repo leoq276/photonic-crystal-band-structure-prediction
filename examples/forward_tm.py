@@ -9,8 +9,6 @@ from pathlib import Path
 
 import matplotlib
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import scipy.io as sio
 import torch
@@ -18,7 +16,6 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from den_inverse import iou_single
-from plots import plot_band_with_material
 from tm_service import fem_bands, load_solver, predict_bands
 
 
@@ -50,7 +47,7 @@ def read_vector(path: Path | None) -> np.ndarray:
     return vector
 
 
-def main() -> None:
+def main(*, show_default: bool = False) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--vector-file",
@@ -65,8 +62,17 @@ def main() -> None:
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--basis-method", choices=("cholesky", "qr"))
     parser.add_argument("--no-cache", action="store_true", help="evaluate DEN without sweep caching")
+    parser.add_argument(
+        "--show", action=argparse.BooleanOptionalAction, default=show_default,
+        help="open the band plot after saving it. Use --no-show for headless runs",
+    )
     parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs/forward")
     args = parser.parse_args()
+    if not args.show:
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from plots import plot_band_with_material
+
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is unavailable")
     torch.set_num_threads(1)
@@ -108,12 +114,19 @@ def main() -> None:
         gap = (float(fem[:, 4].max()), float(fem[:, 5].min()))
         fig, _ = plot_band_with_material(fem, den, material, gap=gap)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(args.output_dir / "bands.png", dpi=200, bbox_inches="tight")
-    plt.close(fig)
+    figure_path = args.output_dir / "bands.png"
+    fig.savefig(figure_path, dpi=200, bbox_inches="tight")
     (args.output_dir / "metrics.json").write_text(
         json.dumps(metrics, indent=2), encoding="utf-8"
     )
     print(json.dumps(metrics, indent=2))
+    print(f"Band plot saved to {figure_path.resolve()}", file=sys.stderr)
+    if args.show:
+        if fig.canvas.required_interactive_framework is None:
+            print("No interactive Matplotlib backend is available. Open the saved PNG.", file=sys.stderr)
+        else:
+            plt.show()
+    plt.close(fig)
 
 
 if __name__ == "__main__":
