@@ -2,12 +2,8 @@
 
 const byId = (id) => document.getElementById(id);
 const SVG_NS = "http://www.w3.org/2000/svg";
-const BAND_COLORS = [
-  "#286783", "#b77850", "#4d897d", "#8c6290", "#b99a48",
-  "#4b739a", "#ad6871", "#65825d", "#947657", "#517c87"
-];
-const PLOT = {x0: 68, x1: 864, y0: 30, y1: 423};
-const GAP_ANIMATION_MS = 650;
+const PLOT = {x0: 50, x1: 0, y0: 38, y1: 0};
+const GAP_ANIMATION_MS = 200;
 const state = {
   meta: null,
   design: [],
@@ -33,6 +29,8 @@ const state = {
   predictBusy: false,
   predictPending: false,
   predictTimer: null,
+  pinnedPair: null,
+  activePair: null,
   gapValues: null,
   gapScale: null,
   gapRows: [],
@@ -59,8 +57,8 @@ function validateVector(values) {
 }
 
 function densityColor(value) {
-  const low = [241, 247, 243];
-  const high = [27, 71, 86];
+  const low = [226, 235, 246];
+  const high = [33, 76, 137];
   return "rgb(" + low.map((x, i) => Math.round(x + (high[i] - x) * value)).join(",") + ")";
 }
 
@@ -76,7 +74,7 @@ function drawEditableOutline(ctx, cellSize, half) {
   ctx.lineTo(2 * half * cellSize, half * cellSize);
   ctx.lineTo(2 * half * cellSize, 0);
   ctx.closePath();
-  ctx.strokeStyle = "#d7834b";
+  ctx.strokeStyle = "#f97c28";
   ctx.lineWidth = 4;
   ctx.stroke();
 }
@@ -92,8 +90,8 @@ function drawUnitCell() {
       const editable = state.meta.editable_index_grid[row][col] !== null;
       ctx.fillStyle = densityColor(state.design[grid[row][col]]);
       ctx.fillRect(col * size, row * size, size, size);
-      ctx.strokeStyle = editable ? "#d5a276" : "#d5e3dc";
-      ctx.lineWidth = editable ? 1.2 : 0.6;
+      ctx.strokeStyle = editable ? "#f9fbff" : "#ffffff";
+      ctx.lineWidth = 1.3;
       ctx.strokeRect(col * size + 0.5, row * size + 0.5, size - 1, size - 1);
     }
   }
@@ -107,7 +105,7 @@ function drawUnitCell() {
   ctx.stroke();
   drawEditableOutline(ctx, size, grid.length / 2);
   const [row, col] = state.selected;
-  ctx.strokeStyle = "#ffca76";
+  ctx.strokeStyle = "#ff912f";
   ctx.lineWidth = 4;
   ctx.strokeRect(col * size + 2, row * size + 2, size - 4, size - 4);
 }
@@ -123,8 +121,13 @@ function syncSelectedControls() {
   state.brush = state.design[index];
   byId("brushSlider").value = String(state.brush);
   byId("brushValue").textContent = state.brush.toFixed(2);
-  byId("selectedCell").textContent = "Selected: row " + (state.selected[0] + 1) +
-    ", column " + (state.selected[1] + 1) + " · design #" + (index + 1);
+  byId("selectedCell").textContent = "R" + (state.selected[0]+1) + " / C" + (state.selected[1]+1);
+  updateBrushButtons();
+}
+
+function updateBrushButtons() {
+  byId("airButton").setAttribute("aria-pressed", state.brush === 0);
+  byId("materialButton").setAttribute("aria-pressed", state.brush === 1);
 }
 
 function updateHistoryButtons() {
@@ -141,11 +144,11 @@ function clearCurrentResults() {
   byId("femResults").hidden = true;
   byId("femLegend").hidden = true;
   byId("femButton").disabled = true;
-  byId("gapSummary").textContent = "Updating band gaps…";
+  byId("gapSummary").textContent = "Updating…";
   byId("gapSummary").classList.toggle("has-open", false);
   byId("gapChart").replaceChildren();
-  byId("gapScaleNegative").textContent = "−";
-  byId("gapScalePositive").textContent = "+";
+  byId("gapRange").textContent = "";
+  byId("gapTitle").textContent = "Updating…";
   byId("plotTooltip").hidden = true;
   byId("predictionTime").textContent = "—";
   byId("totalWait").textContent = "—";
@@ -154,10 +157,6 @@ function clearCurrentResults() {
     ? "Verifying an earlier design; its result will be discarded."
     : "Run a prediction to enable verification.";
   renderPlot();
-}
-
-function updateDeviceLabel() {
-  byId("devicePill").textContent = state.device.toUpperCase() + " · " + state.kPoints + " k POINTS";
 }
 
 function designChanged() {
@@ -340,14 +339,6 @@ function gapMagnitude(values) {
 function paintGapChart(values, scale) {
   state.gapValues = values.slice();
   state.gapScale = scale;
-  byId("gapScaleNegative").textContent = formatGapWidth(-scale);
-  byId("gapScalePositive").textContent = formatGapWidth(scale);
-  const openCount = values.filter((value) => value > 0).length;
-  const summary = byId("gapSummary");
-  summary.textContent = openCount
-    ? openCount + " open gap" + (openCount === 1 ? "" : "s")
-    : "No open gaps on this sampled path";
-  summary.classList.toggle("has-open", openCount > 0);
   state.gapRows.forEach(({row, bar, value}, index) => {
     const width = values[index];
     const fraction = Math.min(0.5, Math.abs(width) / scale * 0.5);
@@ -360,8 +351,23 @@ function paintGapChart(values, scale) {
   });
 }
 
+function focusPair(gaps) {
+  const widest = gaps.reduce((a,b) => a.width >= b.width ? a : b);
+  const pair = state.pinnedPair === null ? widest : gaps[state.pinnedPair - 1];
+  state.activePair = pair.band;
+  state.gapRows.forEach(({row}, i) => row.setAttribute("aria-pressed", i+1 === pair.band));
+  byId("autoGap").setAttribute("aria-pressed", state.pinnedPair === null);
+  const label = pair.width > 0 ? "Gap" : pair.width < 0 ? "Overlap" : "Closed";
+  byId("gapTitle").textContent = label + " " + pair.band + "–" + (pair.band+1);
+  byId("gapRange").textContent = [pair.lower, pair.upper].sort((a,b) => a-b).map(formatFrequency).join(" – ");
+  byId("shadeLegend").hidden = pair.width <= 0;
+}
+
 function renderGaps(bands) {
   const gaps = bandGaps(bands);
+  const count = gaps.filter(g => g.width > 0).length;
+  byId("gapSummary").textContent = count + " open";
+  byId("gapSummary").classList.toggle("has-open", count > 0);
   const target = gaps.map((gap) => gap.width);
   const from = state.gapValues && state.gapValues.length === target.length
     ? state.gapValues.slice() : target.map(() => 0);
@@ -370,12 +376,16 @@ function renderGaps(bands) {
   if (state.gapAnimationFrame !== null) cancelAnimationFrame(state.gapAnimationFrame);
   state.gapAnimationFrame = null;
   state.gapRows = gaps.map((gap) => {
-    const row = document.createElement("div");
-    row.setAttribute("role", "listitem");
+    const row = document.createElement("button");
+    row.addEventListener("click", () => {
+      state.pinnedPair = gap.band;
+      focusPair(gaps);
+      renderPlot();
+    });
     const pair = document.createElement("span");
     pair.className = "gap-pair";
     pair.textContent = gap.band + "–" + (gap.band + 1);
-    const track = document.createElement("div");
+    const track = document.createElement("span");
     track.className = "gap-track";
     const bar = document.createElement("span");
     bar.className = "gap-bar";
@@ -386,6 +396,7 @@ function renderGaps(bands) {
     return {row, bar, value};
   });
   byId("gapChart").replaceChildren(...state.gapRows.map(({row}) => row));
+  focusPair(gaps);
   paintGapChart(from, fromScale);
   if (target.every((width, index) => width === from[index]) && targetScale === fromScale) return gaps;
   const reducedMotion = typeof window !== "undefined" &&
@@ -409,14 +420,14 @@ function renderGaps(bands) {
 
 function showPrediction(result) {
   renderGaps(result.bands);
-  byId("predictionTime").textContent = result.prediction_seconds.toFixed(2) + " s";
+  byId("predictionTime").textContent = Math.round(result.prediction_seconds * 1000) + " ms";
   byId("totalWait").textContent = result.total_seconds === undefined
     ? "—" : result.total_seconds.toFixed(2) + " s";
-  byId("predictionStatus").textContent = "Prediction ready · design version " + result.revision;
+  byId("predictionStatus").textContent = "Prediction ready · " + state.kPoints + " k points";
   byId("femButton").disabled = state.femBusy;
   byId("femStatus").textContent = state.femBusy
     ? "FEM is running for an earlier design."
-    : "Ready to verify this design.";
+    : "Use FEM to check the predicted bands.";
   renderPlot();
 }
 
@@ -467,12 +478,15 @@ function nearestBand(result, verified, x, y) {
 
 function renderPlot() {
   const svg = byId("bandsPlot");
+  const w = svg.clientWidth, h = svg.clientHeight;
+  svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+  PLOT.x1 = w - 14;
+  PLOT.y1 = h - 36;
   svg.replaceChildren();
   const result = state.prediction;
   if (!result || result.revision !== state.revision) {
-    svg.appendChild(svgNode("rect", {x: 44, y: 25, width: 814, height: 400, rx: 12, fill: "#f3f7f5"}));
-    svg.appendChild(svgNode("text", {x: 450, y: 229, "text-anchor": "middle", fill: "#819a99", "font-size": 19},
-      state.meta ? "Drawing a new band structure…" : "Loading example design…"));
+    svg.appendChild(svgNode("text", {x: w/2, y: h/2, "text-anchor": "middle", fill: "#556981", "font-size": 15},
+      state.meta ? "Updating bands…" : "Loading example design…"));
     return;
   }
   const predicted = result.bands;
@@ -482,42 +496,43 @@ function renderPlot() {
   const axisEnd = result.path_ticks[3];
   const pointX = (i) => x0 + (x1 - x0) * i / axisEnd;
 
-  svg.appendChild(svgNode("rect", {x: x0, y: y0, width: x1 - x0, height: y1 - y0, fill: "#fbfdfb"}));
-  for (let i = 0; i <= 5; i++) {
-    const value = yMin + (yMax - yMin) * i / 5;
-    const y = pointY(value);
-    svg.appendChild(svgNode("line", {x1: x0, x2: x1, y1: y, y2: y, stroke: "#e5eeea", "stroke-width": 1}));
-    svg.appendChild(svgNode("text", {x: 55, y: y + 4, "text-anchor": "end", fill: "#71898d", "font-size": 12}, value.toFixed(2)));
+  svg.appendChild(svgNode("text", {x: 8, y: 17, fill: "#556981", "font-size": 14}, "ωa / 2πc"));
+  const step = (yMax-yMin) / (y1-y0) * 40;
+  const unit = 10 ** Math.floor(Math.log10(step));
+  const interval = [1,2,2.5,5,10].find(n => n * unit >= step) * unit;
+  for (let i = Math.ceil(yMin/interval); i * interval <= yMax; i++) {
+    const value = i * interval, y = pointY(value);
+    svg.appendChild(svgNode("line", {x1:x0, x2:x1, y1:y, y2:y, stroke:"#dce5f0"}));
+    svg.appendChild(svgNode("text", {x:x0-10, y:y+4, "text-anchor":"end", fill:"#556981", "font-size":13}, +value.toFixed(4)));
   }
   const ticks = result.path_ticks;
   ["Γ", "X", "M", "Γ"].forEach((label, i) => {
     const x = pointX(ticks[i]);
-    svg.appendChild(svgNode("line", {x1: x, x2: x, y1: y0, y2: y1, stroke: "#d7e5de", "stroke-width": 1}));
-    svg.appendChild(svgNode("text", {x, y: 453, "text-anchor": "middle", fill: "#4a6871", "font-size": 16}, label));
+    svg.appendChild(svgNode("line", {x1: x, x2: x, y1: y0, y2: y1, stroke: "#a4b7d0", "stroke-width": 1}));
+    svg.appendChild(svgNode("text", {x, y: y1+25, "text-anchor": "middle", fill: "#172a42", "font-size": 16}, label));
   });
-  bandGaps(predicted).filter((gap) => gap.width > 0).forEach((gap) => {
+  bandGaps(predicted).filter((gap) => gap.width > 0 && gap.band === state.activePair).forEach((gap) => {
     const top = pointY(gap.upper);
     const bottom = pointY(gap.lower);
     svg.appendChild(svgNode("rect", {x: x0, y: top, width: x1 - x0, height: bottom - top,
-      fill: "#d8eee5", opacity: .66}));
+      fill: "#d8f5eb", opacity: .88}));
   });
   const drawSeries = (data, dashed) => {
     for (let band = 0; band < data[0].length; band++) {
+      const active = band === state.activePair || band + 1 === state.activePair;
       const points = closedRows(data).map((row, i) =>
         (i ? "L" : "M") + pointX(i).toFixed(1) + "," + pointY(row[band]).toFixed(1)).join(" ");
       svg.appendChild(svgNode("path", {
-        d: points, fill: "none", stroke: dashed ? "#b77951" : BAND_COLORS[band % BAND_COLORS.length],
-        "stroke-width": dashed ? 1.7 : 2.1,
-        "stroke-opacity": dashed ? .82 : .95,
+        d: points, fill: "none", stroke: dashed ? "#df7224" : active ? "#164fc4" : "#537fbd",
+        "stroke-width": dashed ? 1.8 : active ? 2.7 : 1.65,
+        "stroke-linejoin": "round",
         "stroke-dasharray": dashed ? "5 5" : ""
       }));
     }
   };
   drawSeries(predicted, false);
   if (verified) drawSeries(verified, true);
-  svg.appendChild(svgNode("rect", {x: x0, y: y0, width: x1 - x0, height: y1 - y0, fill: "none", stroke: "#bfd0cb", "stroke-width": 1}));
-  svg.appendChild(svgNode("text", {x: 16, y: 240, fill: "#6c8184", "font-size": 12, transform: "rotate(-90 16 240)"},
-    "Frequency  ωa / 2πc"));
+  svg.appendChild(svgNode("rect", {x: x0, y: y0, width: x1 - x0, height: y1 - y0, fill: "none", stroke: "#cad7e8", "stroke-width": 1}));
 }
 
 function showFem(result) {
@@ -589,6 +604,7 @@ function editSelectedValue(value) {
     state.sliderChanged = false;
   }
   state.brush = next;
+  updateBrushButtons();
   byId("brushSlider").value = String(next);
   byId("brushValue").textContent = next.toFixed(2);
   const index = selectedIndex();
@@ -612,6 +628,21 @@ function finishSliderEdit() {
 }
 
 function bindControls() {
+  new ResizeObserver(renderPlot).observe(byId("bandsPlot"));
+  const menu = byId("fileMenu");
+  document.addEventListener("click", event => {
+    if (!menu.contains(event.target) || event.target.closest("button")) menu.open = false;
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") menu.open = false;
+  });
+  byId("autoGap").addEventListener("click", () => {
+    state.pinnedPair = null;
+    byId("autoGap").setAttribute("aria-pressed", true);
+    if (!state.prediction) return;
+    focusPair(bandGaps(state.prediction.bands));
+    renderPlot();
+  });
   const cell = byId("cellCanvas");
   cell.addEventListener("pointerdown", beginStroke);
   cell.addEventListener("pointermove", moveStroke);
@@ -643,15 +674,11 @@ function bindControls() {
   byId("materialButton").addEventListener("click", () => { editSelectedValue(1); finishSliderEdit(); });
   byId("kPointSelect").addEventListener("change", (event) => {
     state.kPoints = Number(event.target.value);
-    updateDeviceLabel();
-    byId("plotFootnote").textContent = "Γ → X → M → Γ · " + state.kPoints +
-      " computed k points + closing Γ copied from start · 10 predicted bands · ωa / 2πc";
     designChanged();
     schedulePrediction(0);
   });
   byId("deviceSelect").addEventListener("change", (event) => {
     state.device = event.target.value;
-    updateDeviceLabel();
     designChanged();
     schedulePrediction(0);
   });
@@ -726,7 +753,6 @@ async function initialize() {
     state.cudaReady = Boolean(meta.cuda_ready);
     state.revision = 1;
     state.lastEditAt = performance.now();
-    updateDeviceLabel();
     byId("deviceSelect").replaceChildren(...["cpu", "cuda"].map((device) => {
       const option = document.createElement("option");
       option.value = device;
@@ -739,7 +765,7 @@ async function initialize() {
     byId("kPointSelect").replaceChildren(...meta.k_point_options.map((count) => {
       const option = document.createElement("option");
       option.value = String(count);
-      option.textContent = String(count);
+      option.textContent = count + " k points";
       return option;
     }));
     byId("kPointSelect").value = String(state.kPoints);

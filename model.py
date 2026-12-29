@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import torch
 import torch.nn as nn
 
@@ -135,12 +137,16 @@ class BandedLinear(nn.Module):
             mask = mask.unsqueeze(0)
         return mask
 
+    def mixing_matrix(self, alpha_k=None):
+        w_effective = (self.weight1 @ self.weight2) * self.mask
+        if self.k_net:
+            return torch.einsum("bj,jmn->bmn", alpha_k, w_effective)
+        return w_effective
+
     def forward(self, x, alpha_k=None):
         # x: [batch, channels, modes]
-        W = self.weight1 @ self.weight2
-        w_effective = W * self.mask
+        w_effective = self.mixing_matrix(alpha_k)
         if self.k_net:
-            w_effective = torch.einsum("bj,jmn->bmn", alpha_k, w_effective)
             return torch.einsum("bcm,bmn->bcn", x, w_effective)
         else:
             return torch.einsum("bcm,mn->bcn", x, w_effective)
@@ -275,12 +281,24 @@ class DEN(nn.Module):
             and not any(conv.k_net for conv in self.spec_convs[:-1])
         )
 
-    def forward_material_sweep(self, material_input: torch.Tensor, k: torch.Tensor):
+    def bloch_mixing(self, k: torch.Tensor) -> torch.Tensor:
+        """Build one final-layer mixing matrix per distinct wave-vector feature row."""
+        if not self.supports_material_cache:
+            raise ValueError("Bloch caching requires final-layer conditioning.")
+        final = self.spec_convs[-1]
+        if k.requires_grad:
+            return final.M.mixing_matrix(final.k_net_fun(k))
+        unique, inverse = torch.unique(k, dim=0, return_inverse=True)
+        return final.M.mixing_matrix(final.k_net_fun(unique))[inverse]
+
+    def forward_material_sweep(
+        self, material_input: torch.Tensor, k: torch.Tensor, *, mixing: torch.Tensor | None = None,
+    ):
         """Predict one material at several k points with shared material features.
 
         The input has shape [1, nodes, d_in], and the output order follows k.
-        The cache lives only for this sweep, so it cannot outlive the material
-        or parameter values used to build it.
+        Material features live only for this sweep and retain their autograd graph.
+        Optional precomputed mixing must match the supplied order and fixed weights.
         """
         if not self.supports_material_cache:
             raise ValueError("Material caching requires wave-vector conditioning only in the final block.")
@@ -295,6 +313,7 @@ class DEN(nn.Module):
         final = self.spec_convs[-1]
         spectral_features = final.project(x, self.basis_T[-1])
         local_features = self.ws[-1](x)
-        mixed = final.M(spectral_features, final.k_net_fun(k))
+        mixing = self.bloch_mixing(k) if mixing is None else mixing
+        mixed = torch.einsum("bcm,bmn->bcn", spectral_features, mixing)
         reconstructed = final.reconstruct(mixed, self.basis[-1])
         return self.q(F.gelu(reconstructed + local_features)).permute(0, 2, 1).contiguous()

@@ -12,6 +12,8 @@ rank_ls: [30, 40, 50, 60]
 bw: 50
 Neig: 10
 k_transform: K4_transform
+basis_method: cholesky
+cache_sweeps: true
 
 n_grid: 16
 

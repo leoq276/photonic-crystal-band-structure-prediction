@@ -44,7 +44,9 @@ function element(id) {
 const context = vm.createContext({
   Blob,
   performance: {now: () => 1000},
+  ResizeObserver: class { observe() {} },
   document: {
+    addEventListener() {},
     getElementById: element,
     createElement: (tag) => node(tag),
     createElementNS: (_, tag) => node(tag),
@@ -113,6 +115,7 @@ async function main() {
     ["line", 512, 256], ["line", 512, 0], ["close"], ["stroke"],
   ]);
 
+  const duration = vm.runInContext("GAP_ANIMATION_MS", context);
   const sampleBands = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
     [0.1, 2.2, 2.1, 3.1, 4.1, 5.1, 6.1, 7.1, 8.1, 9.1],
@@ -125,38 +128,42 @@ async function main() {
   vm.runInContext("renderGaps(sampleBands)", context);
   assert.equal(elements.get("gapChart").children.length, 9);
   assert.ok(state().gapValues.every((value) => value === 0));
-  flushAnimation(1650);
+  flushAnimation(1000 + duration);
   assert.equal(elements.get("gapChart").children[0].className, "gap-row open");
   assert.equal(elements.get("gapChart").children[1].className, "gap-row negative");
   assert.equal(state().gapRows[0].bar.style.left, "50.00%");
   assert.ok(parseFloat(state().gapRows[1].bar.style.left) < 50);
   assert.ok(state().gapRows.every(({bar}) => parseFloat(bar.style.width) <= 50));
-  assert.match(elements.get("gapSummary").textContent, /8 open gaps/);
+  assert.equal(elements.get("gapSummary").textContent, "8 open");
+  state().gapRows[1].row.listeners.click();
+  assert.equal(state().activePair, 2);
+  assert.equal(element("shadeLegend").hidden, true);
+  assert.equal(element("gapTitle").textContent, "Overlap 2–3");
   context.largerBands = sampleBands.map((row) => row.map((value, band) =>
     band === 1 ? value + 1.5 : value));
   const previous = Array.from(state().gapValues);
   vm.runInContext("renderGaps(largerBands)", context);
   assert.deepEqual(Array.from(state().gapValues), previous, "new bars start at cached old values");
-  flushAnimation(1325);
+  flushAnimation(1000 + duration / 2);
   const halfway = state().gapValues.slice();
   assert.ok(halfway[0] > previous[0]);
   assert.ok(halfway[0] < vm.runInContext("bandGaps(largerBands)[0].width", context));
   assert.ok(state().gapRows.every(({bar}) => parseFloat(bar.style.width) <= 50),
     "interpolated bars must stay inside the symmetric scale");
-  flushAnimation(1650);
+  flushAnimation(1000 + duration);
   assert.ok(Math.abs(state().gapValues[0] - 2.4) < 1e-10);
   assert.equal(state().gapScale, 2.4);
   context.flippedBands = sampleBands.map((row) => row.map((value, band) =>
     band === 1 ? value - 1.5 : value));
   vm.runInContext("renderGaps(flippedBands)", context);
   assert.equal(state().gapRows[0].row.className, "gap-row open");
-  flushAnimation(1325);
+  flushAnimation(1000 + duration / 2);
   assert.ok(state().gapValues[0] < 0, "the numeric value must cross zero smoothly");
   assert.equal(state().gapRows[0].row.className, "gap-row negative");
   assert.ok(parseFloat(state().gapRows[0].bar.style.left) < 50);
-  flushAnimation(1650);
+  flushAnimation(1000 + duration);
   vm.runInContext("renderGaps(sampleBands)", context);
-  flushAnimation(1325);
+  flushAnimation(1000 + duration / 2);
   const interrupted = Array.from(state().gapValues);
   vm.runInContext("clearCurrentResults()", context);
   assert.equal(animationFrames.size, 0);
@@ -166,13 +173,16 @@ async function main() {
   vm.runInContext("renderGaps(largerBands)", context);
   assert.deepEqual(Array.from(state().gapValues), interrupted,
     "the next animation starts from the interrupted visual values");
-  flushAnimation(1650);
+  flushAnimation(1000 + duration);
 
   const hoverResult = result(1, 2);
   hoverResult.bands = sampleBands;
   context.hoverResult = hoverResult;
   assert.equal(vm.runInContext("closedRows(sampleBands).length", context), 3);
   assert.equal(vm.runInContext("closedRows(sampleBands)[2] === sampleBands[0]", context), true);
+  Object.assign(element("bandsPlot"), {clientWidth: 650, clientHeight: 440});
+  vm.runInContext("state.prediction = hoverResult; originalRenderPlot()", context);
+  assert.equal(element("bandsPlot").attributes.viewBox, "0 0 650 440");
   const hover = vm.runInContext(`nearestBand(hoverResult, null, PLOT.x0,
     plotScale(sampleBands, null).pointY(sampleBands[0][3]))`, context);
   assert.equal(hover.band, 4);
@@ -233,6 +243,14 @@ async function main() {
   assert.equal(state().fem, null, "a stale FEM result must not be displayed");
 
   vm.runInContext("bindControls()", context);
+  state().prediction = result(state().revision);
+  state().prediction.bands = context.largerBands;
+  vm.runInContext("renderGaps(largerBands)", context);
+  assert.equal(state().activePair, 2, "manual selection persists across edits");
+  element("autoGap").listeners.click();
+  assert.equal(state().activePair, 1, "Auto selects the widest gap");
+  assert.equal(element("shadeLegend").hidden, false);
+  state().prediction = null;
   elements.get("exportButton").listeners.click();
   assert.deepEqual(JSON.parse(await exportedBlob.text()), Array(36).fill(0.4));
   await elements.get("importFile").listeners.change({
