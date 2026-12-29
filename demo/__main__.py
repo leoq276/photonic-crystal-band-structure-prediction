@@ -35,10 +35,13 @@ def main(*, open_browser: bool = False) -> None:
         async def startup(self, sockets=None):
             await super().startup(sockets=sockets)
             if self.started and args.browser:
-                url = f"http://127.0.0.1:{args.port}/"
+                url = f"http://127.0.0.1:{args.port}/?view=three-columns-2"
                 Thread(target=webbrowser.open, args=(url,), daemon=True).start()
 
-    DemoServer(uvicorn.Config("demo.app:app", host="127.0.0.1", port=args.port)).run()
+    DemoServer(uvicorn.Config(
+        "demo.app:app", host="127.0.0.1", port=args.port,
+        headers=[("Cache-Control", "no-cache")],
+    )).run()
 
 
 if __name__ == "__main__":
