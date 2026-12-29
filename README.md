@@ -4,13 +4,16 @@ Small, runnable examples for TM band prediction, training, FEM checking, and one
 
 ```bash
 pip install -r requirements.txt
+pip install -r requirements-demo.txt
 python band_prediction_cli/run_prediction.py --device cpu
 python examples/inverse_gap_j5.py --verify-reference --device cpu
 ```
 
 Training defaults to `../data/ev10-rand_uniform.mat` (1,000 materials with 10 k-points each). The raw dataset is not included. The training command writes `outputs/training/history.json` during each epoch, `test_metrics.json` and `test_metrics.csv` after FEM evaluation, and a new checkpoint. The console prints the four Table 2 metrics; the CSV preserves all evaluation metrics and timings. Use `--data PATH` for another dataset; the script prints its material count, k-points per material, mesh nodes, and modes.
 
-Forward prediction accepts a 36-value design vector in `[0,1]` via `--vector-file`. Use `--fem` for reference bands and accuracy metrics. The band-prediction CLI saves the plot and opens a window when an interactive Matplotlib backend is available. Use `--no-show` on a server. `examples/forward_tm.py` saves the plot by default and accepts `--show` to open it. Install `requirements-demo.txt` and run `python -m demo` for the local browser demo.
+The band-prediction launcher opens the interactive demo at `http://127.0.0.1:8000`. Paint the editable triangle or adjust a cell with the slider to update the material and its predicted bands. The interface also supports undo and redo, design import and export, and optional FEM verification. Use `--port` to change the port or `--no-browser` to start the local server without opening a browser. Press Ctrl+C to stop it.
+
+For a one-shot prediction, run `python band_prediction_cli/run_prediction.py --batch --device cpu` or `python examples/forward_tm.py --device cpu`. Pass `--vector-file` with 36 normalized values in `[0,1]`, `--fem` for reference bands and accuracy metrics, or `--show` to open the saved plot.
 
 `--verify-reference` checks the saved inverse-design example without launching a search. For the full search, run `python examples/inverse_gap_j5.py --device cuda`. To train a new model with the raw dataset, run `python train_tm.py --device cuda`.
 
