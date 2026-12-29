@@ -310,16 +310,34 @@ def complex_subspace_from_real(f_ls: torch.Tensor) -> torch.Tensor:
 def orthogonalize_and_project(
     f_ls: torch.Tensor,
     P: torch.Tensor | np.ndarray | None = None,
+    *,
+    basis_method: str = "qr",
 ) -> torch.Tensor:
     V = complex_subspace_from_real(f_ls)
-    Q, _ = torch.linalg.qr(V)
-    if P is None:
-        return Q
-    if not isinstance(P, torch.Tensor):
-        P = torch.as_tensor(P, dtype=Q.dtype, device=Q.device)
-    else:
-        P = P.to(dtype=Q.dtype, device=Q.device)
-    return torch.matmul(P, Q)
+    if P is not None:
+        P = torch.as_tensor(P, dtype=V.dtype, device=V.device)
+    if basis_method == "qr":
+        Q, _ = torch.linalg.qr(V)
+        return Q if P is None else P @ Q
+    if basis_method != "cholesky":
+        raise ValueError("basis_method must be 'cholesky' or 'qr'.")
+
+    projected = V if P is None else P @ V
+    gram = projected.mH @ projected
+    lower, info = torch.linalg.cholesky_ex((gram + gram.mH) * 0.5)
+    diagonal = lower.diagonal(dim1=-2, dim2=-1).real
+    threshold = torch.finfo(projected.real.dtype).eps ** 0.5
+    safe = (info == 0) & (diagonal.amin(-1) > threshold * diagonal.amax(-1))
+    if bool(safe.all()):
+        return torch.linalg.solve_triangular(lower, projected.mH, upper=False).mH
+
+    # Gram factorization squares the condition number. Preserve the projected
+    # span with QR when it is full rank but too ill-conditioned for Cholesky.
+    singular = torch.linalg.svdvals(projected.detach())
+    tolerance = max(projected.shape[-2:]) * torch.finfo(projected.real.dtype).eps
+    if bool((singular[..., -1] <= tolerance * singular[..., 0]).any()):
+        raise ValueError("Periodic projection produced a numerically rank-deficient trial basis.")
+    return torch.linalg.qr(projected, mode="reduced")[0]
 
 
 def _select_batch_item(obj, idx: int):
@@ -416,8 +434,9 @@ def get_eigenpairs_torch(
     return_vecs: bool = False,
     return_lambda: bool = False,
     jitter: float = 0.0,
+    basis_method: str = "qr",
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    Q = orthogonalize_and_project(f_ls, P)
+    Q = orthogonalize_and_project(f_ls, P, basis_method=basis_method)
     Ak, Bk = project_generalized_matrices(Q, A_mats, B_mats, idx_A=idx_A, idx_B=idx_B)
     lam, small_vecs = solve_projected_hermitian(
         Ak,
@@ -805,6 +824,51 @@ def get_residual(A_ls, B_ls, E_ls, V_ls, P):
     return res, denum
 
 
+def band_gaps(E_ls: np.ndarray):
+    E_max = E_ls.max(axis=1)
+    E_min = E_ls.min(axis=1)
+    gaps = E_min[:, 1:] - E_max[:, :-1]
+    has_gap = gaps > 0.01
+    gap_loc = []
+    for n in range(E_ls.shape[0]):
+        gap_dict = {}
+        for j in range(E_ls.shape[2] - 1):
+            if has_gap[n, j]:
+                gap_dict[j] = (E_max[n, j], E_min[n, j + 1])
+        gap_loc.append(gap_dict)
+    return gap_loc, gaps, has_gap
+
+
+def interval_intersection(a, b):
+    return max(0.0, min(a[1], b[1]) - max(a[0], b[0]))
+
+
+def total_intersection(intervals1, intervals2):
+    return sum(interval_intersection(a, b) for a in intervals1 for b in intervals2)
+
+
+def total_length(intervals):
+    return sum(r - l for l, r in intervals)
+
+
+def band_gap_iou_single(gaps_true, gaps_pred, eps: float = 1e-12):
+    if len(gaps_true) == 0 and len(gaps_pred) == 0:
+        return 1.0
+    if len(gaps_true) == 0 or len(gaps_pred) == 0:
+        return 0.0
+    inter = total_intersection(gaps_true, gaps_pred)
+    union = total_length(gaps_true) + total_length(gaps_pred) - inter
+    return inter / (union + eps)
+
+
+def band_gap_iou_loss(gap_loc_true, gap_loc_pred):
+    ious = []
+    for true_i, pred_i in zip(gap_loc_true, gap_loc_pred):
+        ious.append(band_gap_iou_single(list(true_i.values()), list(pred_i.values())))
+    mean_iou = np.mean(ious)
+    return 1.0 - mean_iou, np.array(ious)
+
+
 @dataclass
 class MeshInterpolationIndex:
     uc_idx: torch.Tensor
@@ -859,6 +923,8 @@ class FastBandSolver:
                 raise ValueError("Either config_path or config must be provided.")
             config = read_yaml(config_path)
         self.config = config
+        self.basis_method = config.get("basis_method", "cholesky")
+        self.cache_sweeps = config.get("cache_sweeps", True)
         self.batch_size = batch_size
         self.device = torch.device(device)
         self.cdtype = torch.complex64
@@ -987,16 +1053,11 @@ class FastBandSolver:
         )
 
     def model_input_from_unit_cell(
-        self, uc_flat: torch.Tensor, k_indices: torch.Tensor | None = None
+        self, uc_flat: torch.Tensor, k_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         eps_x = uc_flat.to(self.device).reshape(-1)[self.interp.eps_p_idx]
-        positions = (
-            self.p_batch[: self.Nk]
-            if k_indices is None
-            else self.p_batch.index_select(0, k_indices)
-        )
-        eps_x = eps_x.reshape(1, -1, 1).repeat(positions.shape[0], 1, 1)
-        return torch.cat([eps_x, positions], dim=2)
+        positions = self.p_batch[:self.Nk] if k_indices is None else self.p_batch[k_indices]
+        return torch.cat([eps_x.reshape(1, -1, 1).expand(len(positions), -1, -1), positions], dim=2)
 
     def solve_from_subspace(
         self,
@@ -1007,11 +1068,7 @@ class FastBandSolver:
         return_vecs: bool = False,
         return_lambda: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        idx_A = (
-            list(range(f_ls.shape[0]))
-            if k_indices is None
-            else k_indices.detach().cpu().tolist()
-        )
+        idx_A = list(range(f_ls.shape[0])) if k_indices is None else k_indices.tolist()
         return get_eigenpairs_torch(
             self.S1,
             f_ls,
@@ -1022,6 +1079,7 @@ class FastBandSolver:
             idx_B=[0] * f_ls.shape[0],
             return_vecs=return_vecs,
             return_lambda=return_lambda,
+            basis_method=self.basis_method,
         )
 
     def solve(
@@ -1035,36 +1093,23 @@ class FastBandSolver:
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.model is None:
             raise RuntimeError("FastBandSolver was created with load_model=False.")
-        if k_indices is not None and self.batch_size != 1:
-            raise ValueError("k_indices is supported only with batch_size=1.")
         uc_flat = (
             self.material_from_wedge(design)
             if from_wedge
             else design.reshape(-1).to(self.device)
         )
         mass = self.mass_from_unit_cell(uc_flat)
-        selected = (
-            None
-            if k_indices is None
-            else torch.as_tensor(k_indices, dtype=torch.long, device=self.device)
-        )
-        k_features = (
-            self.K_batch[: self.Nk]
-            if selected is None
-            else self.K_batch.index_select(0, selected)
-        )
-        if (
-            len(k_features) > 1
-            and self.model.supports_material_cache
-            and not self.model.training
-            and not torch.is_grad_enabled()
-        ):
-            eps_x = uc_flat.reshape(-1)[self.interp.eps_p_idx].unsqueeze(1)
-            material_input = torch.cat([eps_x, self.p_batch[0]], dim=1).unsqueeze(0)
-            f_ls = self.model.forward_material_sweep(material_input, k_features)
+        selected = None if k_indices is None else torch.as_tensor(k_indices, dtype=torch.long, device=self.device)
+        if selected is not None and (selected.ndim != 1 or len(selected) == 0):
+            raise ValueError("k_indices must be a nonempty list of path indices.")
+        wave_vectors = self.K_batch[:self.Nk] if selected is None else self.K_batch.index_select(0, selected)
+        if self.cache_sweeps and len(wave_vectors) > 1 and self.model.supports_material_cache and not self.model.training:
+            epsilon = uc_flat[self.interp.eps_p_idx].reshape(-1, 1)
+            material = torch.cat([epsilon, self.p_batch[0]], dim=-1).unsqueeze(0)
+            f_ls = self.model.forward_material_sweep(material, wave_vectors)
         else:
             x = self.model_input_from_unit_cell(uc_flat, selected)
-            f_ls = self.model(x, k_features)
+            f_ls = self.model(x, wave_vectors)
         values, vecs = self.solve_from_subspace(
             f_ls,
             mass,
@@ -1072,4 +1117,4 @@ class FastBandSolver:
             return_vecs=return_vecs,
             return_lambda=return_lambda,
         )
-        return values.reshape(f_ls.shape[0], self.Neig), vecs
+        return values.reshape(len(wave_vectors), self.Neig), vecs

@@ -11,11 +11,8 @@
 #SBATCH --output=slurm-%j.out
 
 set -euo pipefail
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# Activate the intended environment before sbatch, or set PYTHON_BIN explicitly.
-PYTHON_BIN="${PYTHON_BIN:-python}"
-cd "$ROOT_DIR"
-"$PYTHON_BIN" train_tm.py \
+cd "${SLURM_SUBMIT_DIR:-$PWD}"
+"${PYTHON:-python}" train_tm.py \
   --data ../data/ev10-rand_uniform.mat \
   --device cuda \
   --output-dir outputs/training_uniform
